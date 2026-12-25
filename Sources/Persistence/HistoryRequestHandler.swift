@@ -64,10 +64,12 @@ actor HistoryRequestHandler {
             recentHistoryRequest.resultType = .transactionsOnly
             let recentHistory = try backgroundContext.execute(recentHistoryRequest) as? NSPersistentHistoryResult
             
-            // Without recent transactions, stop at the token: its own
-            // transaction has to stay for the token to remain valid.
+            // The token's own transaction has to stay for the token to remain
+            // valid. If it is not a recent one, stop at the token: a recent
+            // transaction may have been saved after the last fetch pass.
+            let recentTransactions = recentHistory?.result as? [NSPersistentHistoryTransaction] ?? []
             let purgeHistoryRequest: NSPersistentHistoryChangeRequest
-            if let oldestToKeep = (recentHistory?.result as? [NSPersistentHistoryTransaction])?.first {
+            if let oldestToKeep = recentTransactions.first, recentTransactions.contains(where: { $0.token == token }) {
                 purgeHistoryRequest = .deleteHistory(before: oldestToKeep)
             } else {
                 purgeHistoryRequest = .deleteHistory(before: token)
@@ -152,8 +154,18 @@ actor HistoryRequestHandler {
     }
     
     private func fetchHistoryTransactions() throws -> [NSPersistentHistoryTransaction] {
-        let token = historyToken.getToken()
-        
+        do {
+            return try fetchHistoryTransactions(after: historyToken.getToken())
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSPersistentHistoryTokenExpiredError {
+            // The token never becomes valid again, so keeping it would fail
+            // every later fetch. Reporting known objects again is harmless.
+            logger.error("History token expired, reading all remaining history")
+            historyToken.setToken(nil)
+            return try fetchHistoryTransactions(after: nil)
+        }
+    }
+    
+    private func fetchHistoryTransactions(after token: NSPersistentHistoryToken?) throws -> [NSPersistentHistoryTransaction] {
         let fetchHistoryRequest = NSPersistentHistoryChangeRequest.fetchHistory(after: token)
 
         guard let historyResult = try backgroundContext.execute(fetchHistoryRequest) as? NSPersistentHistoryResult else {

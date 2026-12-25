@@ -1,5 +1,6 @@
 import XCTest
 import CoreData
+import os
 @testable import Persistence
 
 final class PersistenceTests: XCTestCase {
@@ -176,6 +177,87 @@ final class PersistenceTests: XCTestCase {
         try await insertNote(into: persistence, author: "4")
         let nextUpdates = try await handler.fetchUpdates()
         XCTAssertEqual(nextUpdates.count, 1)
+    }
+
+    // Runs `action` on the main queue during the first merge into the view context, which is
+    // after a fetch pass has read the history and before the fetch ends.
+    private func onFirstMerge(in persistence: Persistence, _ action: @escaping @Sendable () -> Void) {
+        let hasRun = OSAllocatedUnfairLock(initialState: false)
+        nonisolated(unsafe) let observer = NotificationCenter.default.addObserver(
+            forName: NSManagedObjectContext.didMergeChangesObjectIDsNotification,
+            object: persistence.container.viewContext,
+            queue: nil
+        ) { _ in
+            let isFirst = hasRun.withLock { hasRun in
+                defer { hasRun = true }
+                return !hasRun
+            }
+            if isFirst { action() }
+        }
+        addTeardownBlock { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private static func insertNoteInBackground(into container: NSPersistentContainer, author: String) {
+        let context = container.newBackgroundContext()
+        context.performAndWait {
+            context.transactionAuthor = author
+            _ = NSManagedObject(entity: container.managedObjectModel.entitiesByName["Note"]!, insertInto: context)
+            do {
+                try context.save()
+            } catch {
+                XCTFail("Could not save: \(error)")
+            }
+        }
+    }
+
+    // All consumed history is old, and a recent transaction lands before the
+    // purge. The purge must not take the token's own transaction with it.
+    func testSaveDuringFetchDoesNotExpireToken() async throws {
+        let name = "persistence-purge-race"
+        let persistence = await makeNotePersistence(name)
+        for author in ["1", "2"] {
+            try await insertNote(into: persistence, author: author)
+        }
+        try await Task.sleep(for: .seconds(1))
+
+        let container = persistence.container
+        onFirstMerge(in: persistence) {
+            Self.insertNoteInBackground(into: container, author: "3")
+        }
+        let handler = HistoryRequestHandler(container: container,
+                                            historyToken: HistoryToken(appPathComponent: name),
+                                            historyRetention: 0.5)
+        let updates = try await handler.fetchUpdates()
+        XCTAssertEqual(updates.count, 2)
+        // "1" is gone, so the purge did run
+        let remaining = try await historyAuthors(in: persistence)
+        XCTAssertEqual(remaining, ["2", "3"])
+
+        let nextUpdates = try await handler.fetchUpdates()
+        XCTAssertEqual(nextUpdates.count, 1)
+    }
+
+    func testExpiredTokenIsReset() async throws {
+        let persistence = await makeNotePersistence("persistence-expired-token")
+        try await insertNote(into: persistence, author: "1")
+        _ = try await persistence.fetchUpdates()
+        for author in ["2", "3"] {
+            try await insertNote(into: persistence, author: author)
+        }
+
+        // Something else purges the token's transaction
+        let context = persistence.container.newBackgroundContext()
+        try await context.perform {
+            let request = NSPersistentHistoryChangeRequest.fetchHistory(after: nil as NSPersistentHistoryToken?)
+            let result = try context.execute(request) as? NSPersistentHistoryResult
+            let newest = try XCTUnwrap((result?.result as? [NSPersistentHistoryTransaction])?.last)
+            _ = try context.execute(NSPersistentHistoryChangeRequest.deleteHistory(before: newest))
+        }
+
+        let updates = try await persistence.fetchUpdates()
+        XCTAssertEqual(updates.count, 1)
+        let nextUpdates = try await persistence.fetchUpdates()
+        XCTAssertTrue(nextUpdates.isEmpty)
     }
 
     func testLoadErrorIsNilForLoadedStore() {
