@@ -12,3 +12,4 @@ Review only; no source changed. All 10 existing tests pass. Findings were reprod
 Each fix has regression tests that fail without it.
 
 - **Purge:** it now stops at the token unless the token's transaction is itself recent. An expired token (134301) is reset and the remaining history is read again, which can report known objects once more.
+- **Joined calls:** a call only joins a running fetch that excludes the same authors; otherwise it waits and runs its own. Each transaction is still consumed once, by whichever call reads it first.

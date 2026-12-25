@@ -18,6 +18,7 @@ actor HistoryRequestHandler {
     private let executor: ManagedObjectContextExecutor
     private let historyRetention: TimeInterval
     private var activeFetch: Task<[NSManagedObjectID], Error>?
+    private var activeExcludedAuthors: Set<String> = []
     private var needsAnotherPass = false
 
     // The actor's jobs run on backgroundContext's queue, so history requests
@@ -92,9 +93,15 @@ actor HistoryRequestHandler {
         // join the in-flight fetch instead of starting their own. The pass may
         // have read the history before the caller's change was saved, so it is
         // followed by another one.
-        if let activeFetch {
-            needsAnotherPass = true
-            return try await activeFetch.value
+        // A caller with other exclusions waits for its own fetch instead: a
+        // shared pass would consume its changes under the wrong exclusions.
+        // Check again after waiting, as another caller may have been faster.
+        while let activeFetch {
+            if activeExcludedAuthors == excludedAuthors {
+                needsAnotherPass = true
+                return try await activeFetch.value
+            }
+            _ = await activeFetch.result
         }
         let fetch = Task {
             defer {
@@ -117,6 +124,7 @@ actor HistoryRequestHandler {
             return results
         }
         activeFetch = fetch
+        activeExcludedAuthors = excludedAuthors
         return try await fetch.value
     }
 

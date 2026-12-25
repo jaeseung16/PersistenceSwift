@@ -260,6 +260,29 @@ final class PersistenceTests: XCTestCase {
         XCTAssertTrue(nextUpdates.isEmpty)
     }
 
+    // The second caller arrives during a fetch that excludes the author it wants to hear about.
+    func testOverlappingFetchKeepsItsOwnExclusions() async throws {
+        let name = "persistence-overlapping-exclusions"
+        let persistence = await makeNotePersistence(name)
+        try await insertNote(into: persistence, author: "Other")
+
+        let container = persistence.container
+        let handler = HistoryRequestHandler(container: container, historyToken: HistoryToken(appPathComponent: name))
+        let secondFetch = OSAllocatedUnfairLock<Task<[NSManagedObjectID], Error>?>(initialState: nil)
+        onFirstMerge(in: persistence) {
+            Self.insertNoteInBackground(into: container, author: "App")
+            secondFetch.withLock { $0 = Task.detached { try await handler.fetchUpdates() } }
+            // The first fetch waits for this merge, so the second one overlaps it
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+
+        let first = try await handler.fetchUpdates(excludingAuthors: ["App"])
+        XCTAssertEqual(first.count, 1)
+        let second = try await XCTUnwrap(secondFetch.withLock { $0 }).value
+        XCTAssertEqual(second.count, 1)
+        XCTAssertNotEqual(first, second)
+    }
+
     func testLoadErrorIsNilForLoadedStore() {
         XCTAssertNil(makePersistence().loadError)
     }

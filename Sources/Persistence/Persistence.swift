@@ -75,6 +75,10 @@ public actor Persistence {
     /// Merges persistent history recorded since the last call into the view context and returns
     /// the IDs of the objects it touched. Transactions whose `author` is in `excludedAuthors` are
     /// merged and consumed but their objects are not returned, e.g. to ignore the app's own saves.
+    ///
+    /// Each transaction is consumed once, by whichever call reads it first, so callers should
+    /// normally all pass the same `excludedAuthors`. Overlapping calls that do share one fetch;
+    /// others run one after the other.
     public func fetchUpdates(excludingAuthors excludedAuthors: Set<String> = []) async throws -> [NSManagedObjectID] {
         return try await historyRequestHandler.fetchUpdates(excludingAuthors: excludedAuthors)
     }
