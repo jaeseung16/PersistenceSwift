@@ -101,7 +101,8 @@ for domain-level data handlers in apps that consume this package.
 Deferred (API design decisions, not taken up here):
 
 - Surfacing `loadPersistentStores` failure to callers (e.g., an `async throws`
-  factory) instead of logging.
+  factory) instead of logging. Since done with `Persistence.loadError`, which
+  leaves the initializer unchanged.
 - Replacing the operation-based CloudKit API in `DatabaseOperationHelper` with
   the async `CKDatabase.databaseChanges(since:)` family, which would eliminate
   the callback-isolation problem entirely.

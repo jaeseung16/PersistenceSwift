@@ -7,6 +7,11 @@ public actor Persistence {
     private static let logger = Logger()
     
     nonisolated public let container: NSPersistentContainer
+    /// The error from loading the persistent store, or `nil` if it loaded. When it is set, the
+    /// container has no store: fetches come back empty and the `save` methods throw this error if
+    /// there is anything to save. Saving a context directly raises an Objective-C exception, which
+    /// Swift cannot catch.
+    nonisolated public let loadError: Error?
     private let usingCloud: Bool
     private let historyRequestHandler: HistoryRequestHandler
     
@@ -35,11 +40,17 @@ public actor Persistence {
             description?.cloudKitContainerOptions = NSPersistentCloudKitContainerOptions(containerIdentifier: identifier)
         }
         
+        // The store is not added asynchronously, so the handler has run by the
+        // time loadPersistentStores returns.
+        var loadError: Error?
         container.loadPersistentStores(completionHandler: { (storeDescription, error) in
             if let error = error as NSError? {
+                loadError = error
                 Persistence.logger.error("Could not load persistent store: \(storeDescription), \(error), \(error.userInfo)")
             }
         })
+        
+        self.loadError = loadError
         
         Persistence.logger.log("persistentStores = \(String(describing: self.container.persistentStoreCoordinator.persistentStores))")
 
@@ -66,11 +77,23 @@ public actor Persistence {
     /// Merges persistent history recorded since the last call into the view context and returns
     /// the IDs of the objects it touched. Transactions whose `author` is in `excludedAuthors` are
     /// merged and consumed but their objects are not returned, e.g. to ignore the app's own saves.
+    ///
+    /// Each transaction is consumed once, by whichever call reads it first, so callers should
+    /// normally all pass the same `excludedAuthors`. Overlapping calls that do share one fetch;
+    /// others run one after the other.
     public func fetchUpdates(excludingAuthors excludedAuthors: Set<String> = []) async throws -> [NSManagedObjectID] {
         return try await historyRequestHandler.fetchUpdates(excludingAuthors: excludedAuthors)
     }
     
     // MARK: - Save
+    // Without a store, NSManagedObjectContext.save() raises an exception
+    // instead of throwing. The consumer may have added a store since init.
+    nonisolated private func checkStoreIsLoaded() throws {
+        if let loadError, container.persistentStoreCoordinator.persistentStores.isEmpty {
+            throw loadError
+        }
+    }
+
     public func save(with contextName: String) async throws {
         let context = container.viewContext
         // Rename, save, and restore inside one perform block so overlapping
@@ -84,6 +107,7 @@ public actor Persistence {
                 Persistence.logger.debug("There are no changes to save")
                 return
             }
+            try self.checkStoreIsLoaded()
             try context.save()
         }
     }
@@ -131,6 +155,7 @@ public actor Persistence {
                 Persistence.logger.debug("There are no changes to save")
                 return
             }
+            try self.checkStoreIsLoaded()
             try context.save()
         }
     }
