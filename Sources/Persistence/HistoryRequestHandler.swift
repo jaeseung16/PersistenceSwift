@@ -16,7 +16,9 @@ actor HistoryRequestHandler {
     private let historyToken: HistoryToken
     private let backgroundContext: NSManagedObjectContext
     private let executor: ManagedObjectContextExecutor
+    private let historyRetention: TimeInterval
     private var activeFetch: Task<[NSManagedObjectID], Error>?
+    private var needsAnotherPass = false
 
     // The actor's jobs run on backgroundContext's queue, so history requests
     // can use the context directly instead of blocking in performAndWait.
@@ -24,9 +26,12 @@ actor HistoryRequestHandler {
         executor.asUnownedSerialExecutor()
     }
 
-    init(container: NSPersistentContainer, historyToken: HistoryToken) {
+    static let defaultHistoryRetention: TimeInterval = 7 * 24 * 60 * 60
+
+    init(container: NSPersistentContainer, historyToken: HistoryToken, historyRetention: TimeInterval = HistoryRequestHandler.defaultHistoryRetention) {
         self.container = container
         self.historyToken = historyToken
+        self.historyRetention = historyRetention
         let backgroundContext = container.newBackgroundContext()
         self.backgroundContext = backgroundContext
         self.executor = ManagedObjectContextExecutor(context: backgroundContext)
@@ -35,9 +40,9 @@ actor HistoryRequestHandler {
     // MARK: - Purge History
     private var needsPurge = true
 
-    // History already consumed before the stored token only wastes disk
-    // space, so purging can wait until the first fetch pass instead of
-    // racing an unstructured task at init.
+    // Old history only wastes disk space, so purging can wait until the first
+    // fetch pass has succeeded. By then everything in it has been consumed
+    // here, however long ago the previous launch was.
     private func purgeHistoryIfNeeded() {
         guard needsPurge else {
             return
@@ -51,8 +56,22 @@ actor HistoryRequestHandler {
             return
         }
         
-        let purgeHistoryRequest = NSPersistentHistoryChangeRequest.deleteHistory(before: token)
         do {
+            // CloudKit mirroring and the Spotlight delegate read the same
+            // history at their own pace, so recent transactions are kept even
+            // though they have been consumed here.
+            let recentHistoryRequest = NSPersistentHistoryChangeRequest.fetchHistory(after: Date(timeIntervalSinceNow: -historyRetention))
+            recentHistoryRequest.resultType = .transactionsOnly
+            let recentHistory = try backgroundContext.execute(recentHistoryRequest) as? NSPersistentHistoryResult
+            
+            // Without recent transactions, stop at the token: its own
+            // transaction has to stay for the token to remain valid.
+            let purgeHistoryRequest: NSPersistentHistoryChangeRequest
+            if let oldestToKeep = (recentHistory?.result as? [NSPersistentHistoryTransaction])?.first {
+                purgeHistoryRequest = .deleteHistory(before: oldestToKeep)
+            } else {
+                purgeHistoryRequest = .deleteHistory(before: token)
+            }
             _ = try backgroundContext.execute(purgeHistoryRequest)
         } catch {
             logger.error("Could not purge history: \(error.localizedDescription, privacy: .public)")
@@ -68,21 +87,38 @@ actor HistoryRequestHandler {
         // The actor is reentrant at the awaits inside processUpdates(): a
         // second call arriving mid-pass would re-read the same history token
         // and merge the same transactions twice. Concurrent callers therefore
-        // join the in-flight pass instead of starting their own.
+        // join the in-flight fetch instead of starting their own. The pass may
+        // have read the history before the caller's change was saved, so it is
+        // followed by another one.
         if let activeFetch {
+            needsAnotherPass = true
             return try await activeFetch.value
         }
         let fetch = Task {
-            defer { activeFetch = nil }
-            return try await processUpdates(excludingAuthors: excludedAuthors)
+            defer {
+                activeFetch = nil
+                needsAnotherPass = false
+            }
+            var results = try await processUpdates(excludingAuthors: excludedAuthors)
+            while needsAnotherPass {
+                needsAnotherPass = false
+                do {
+                    results += try await processUpdates(excludingAuthors: excludedAuthors)
+                } catch {
+                    // The token is already past the earlier results, so
+                    // throwing here would lose them for good.
+                    logger.error("Could not fetch further history: \(error.localizedDescription, privacy: .public)")
+                    break
+                }
+            }
+            purgeHistoryIfNeeded()
+            return results
         }
         activeFetch = fetch
         return try await fetch.value
     }
 
     private func processUpdates(excludingAuthors excludedAuthors: Set<String>) async throws -> [NSManagedObjectID] {
-        purgeHistoryIfNeeded()
-
         let transactions = try fetchHistoryTransactions()
         
         var results: [NSManagedObjectID] = []
@@ -128,7 +164,9 @@ actor HistoryRequestHandler {
             throw PersistenceError.historyTransactionsNotFound
         }
         
-        return historyTransactions.reversed()
+        // Oldest first, as Core Data returns them: the token is advanced per
+        // transaction and must end on the newest one.
+        return historyTransactions
     }
     
 }

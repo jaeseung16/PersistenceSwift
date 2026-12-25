@@ -7,6 +7,9 @@ public actor Persistence {
     private static let logger = Logger()
     
     nonisolated public let container: NSPersistentContainer
+    /// The error from loading the persistent store, or `nil` if it loaded. When it is set, the
+    /// container has no store: fetches come back empty and saves fail.
+    nonisolated public let loadError: Error?
     private let usingCloud: Bool
     private let historyRequestHandler: HistoryRequestHandler
     
@@ -35,11 +38,17 @@ public actor Persistence {
             description?.cloudKitContainerOptions = NSPersistentCloudKitContainerOptions(containerIdentifier: identifier)
         }
         
+        // The store is not added asynchronously, so the handler has run by the
+        // time loadPersistentStores returns.
+        var loadError: Error?
         container.loadPersistentStores(completionHandler: { (storeDescription, error) in
             if let error = error as NSError? {
+                loadError = error
                 Persistence.logger.error("Could not load persistent store: \(storeDescription), \(error), \(error.userInfo)")
             }
         })
+        
+        self.loadError = loadError
         
         Persistence.logger.log("persistentStores = \(String(describing: self.container.persistentStoreCoordinator.persistentStores))")
 

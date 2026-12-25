@@ -5,6 +5,7 @@ Persistence --> HistoryRequestHandler
 
 class Persistence {
     + container: NSPersistentContainer
+    + loadError: Error?
     + cloudContainer: NSPersistentCloudKitContainer?
     - usingCloud: Bool
     - historyRequestHandler: HistoryRequestHandler
@@ -21,6 +22,7 @@ HistoryRequestHandler --> HistoryToken
 class HistoryRequestHandler {
     - container: NSPersistentContainer
     - historyToken: HistoryToken
+    - historyRetention: TimeInterval
     + invalidateHistoryToken()
     + fetchUpdastes()
     ~ purgeHistory()
