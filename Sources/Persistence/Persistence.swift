@@ -8,7 +8,9 @@ public actor Persistence {
     
     nonisolated public let container: NSPersistentContainer
     /// The error from loading the persistent store, or `nil` if it loaded. When it is set, the
-    /// container has no store: fetches come back empty and saves fail.
+    /// container has no store: fetches come back empty and the `save` methods throw this error if
+    /// there is anything to save. Saving a context directly raises an Objective-C exception, which
+    /// Swift cannot catch.
     nonisolated public let loadError: Error?
     private let usingCloud: Bool
     private let historyRequestHandler: HistoryRequestHandler
@@ -84,6 +86,14 @@ public actor Persistence {
     }
     
     // MARK: - Save
+    // Without a store, NSManagedObjectContext.save() raises an exception
+    // instead of throwing. The consumer may have added a store since init.
+    nonisolated private func checkStoreIsLoaded() throws {
+        if let loadError, container.persistentStoreCoordinator.persistentStores.isEmpty {
+            throw loadError
+        }
+    }
+
     public func save(with contextName: String) async throws {
         let context = container.viewContext
         // Rename, save, and restore inside one perform block so overlapping
@@ -97,6 +107,7 @@ public actor Persistence {
                 Persistence.logger.debug("There are no changes to save")
                 return
             }
+            try self.checkStoreIsLoaded()
             try context.save()
         }
     }
@@ -144,6 +155,7 @@ public actor Persistence {
                 Persistence.logger.debug("There are no changes to save")
                 return
             }
+            try self.checkStoreIsLoaded()
             try context.save()
         }
     }

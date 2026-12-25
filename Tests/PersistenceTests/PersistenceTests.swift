@@ -287,7 +287,7 @@ final class PersistenceTests: XCTestCase {
         XCTAssertNil(makePersistence().loadError)
     }
 
-    func testLoadErrorIsSetForUnreadableStore() throws {
+    private func makeUnreadablePersistence() throws -> Persistence {
         let name = "persistence-unreadable-\(UUID().uuidString)"
         let directory = NSPersistentContainer.defaultDirectoryURL()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -298,7 +298,49 @@ final class PersistenceTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
 
-        let persistence = Persistence(name: name, identifier: "", model: Self.makeModel(), isCloud: false)
-        XCTAssertNotNil(persistence.loadError)
+        return Persistence(name: name, identifier: "", model: Self.makeModel(), isCloud: false)
+    }
+
+    func testLoadErrorIsSetForUnreadableStore() throws {
+        XCTAssertNotNil(try makeUnreadablePersistence().loadError)
+    }
+
+    private func assertIsLoadError(_ error: Error, of persistence: Persistence, line: UInt = #line) {
+        XCTAssertEqual(error as NSError, persistence.loadError as NSError?, line: line)
+    }
+
+    // Without the check in save(), these crash the test process.
+    func testSaveThrowsLoadErrorWithoutStore() async throws {
+        let persistence = try makeUnreadablePersistence()
+        do {
+            try await insertNote(into: persistence, author: "1")
+            XCTFail("save() should throw")
+        } catch {
+            assertIsLoadError(error, of: persistence)
+        }
+        do {
+            try await persistence.save(with: "test")
+            XCTFail("save(with:) should throw")
+        } catch {
+            assertIsLoadError(error, of: persistence)
+        }
+    }
+
+    func testSaveCompletionHandlerReportsLoadErrorWithoutStore() async throws {
+        let persistence = try makeUnreadablePersistence()
+        let context = persistence.container.viewContext
+        await context.perform {
+            _ = NSManagedObject(entity: context.persistentStoreCoordinator!.managedObjectModel.entitiesByName["Note"]!, insertInto: context)
+        }
+        let finished = expectation(description: "save finished")
+        let saveError = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        await persistence.save { result in
+            if case .failure(let error) = result {
+                saveError.withLock { $0 = error }
+            }
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 5)
+        assertIsLoadError(try XCTUnwrap(saveError.withLock { $0 }), of: persistence)
     }
 }
